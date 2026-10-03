@@ -22,6 +22,7 @@ from constants import JOBS_DB, CANDIDATE_SKILLS_FILE, RESUME_FILE
 
 logger = logging.getLogger(__name__)
 logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpx2").setLevel(logging.WARNING)
 logging.getLogger("openai").setLevel(logging.WARNING)
 
 # ============= Pydantic Models =============
