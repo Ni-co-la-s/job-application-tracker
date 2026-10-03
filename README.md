@@ -74,23 +74,32 @@ Each pipeline stage has its own model configuration:
 SKILLS_EXTRACTION_MODEL=gpt-4.1-nano
 SKILLS_EXTRACTION_API_KEY=sk-...
 SKILLS_EXTRACTION_BASE_URL=https://api.openai.com/v1
+SKILLS_EXTRACTION_REQUEST_OPTIONS='{}'
 
 SKILLS_MATCHING_MODEL=gpt-4.1-mini
 SKILLS_MATCHING_API_KEY=sk-...
 SKILLS_MATCHING_BASE_URL=https://api.openai.com/v1
+SKILLS_MATCHING_REQUEST_OPTIONS='{}'
 
 JOB_SCORING_MODEL=gpt-4.1-mini
 JOB_SCORING_API_KEY=sk-...
 JOB_SCORING_BASE_URL=https://api.openai.com/v1
+JOB_SCORING_REQUEST_OPTIONS='{}'
 
 CHAT_MODEL=Qwen3 8B
 CHAT_API_KEY= ...
 CHAT_BASE_URL='http://localhost:8000/v1'
+CHAT_REQUEST_OPTIONS='{}'
 
 RESUME_TAILORING_MODEL=gpt-4o-mini
 RESUME_TAILORING_API_KEY= ...
 RESUME_TAILORING_BASE_URL=https://api.openai.com/v1
+RESUME_TAILORING_REQUEST_OPTIONS='{}'
 ```
+
+`*_REQUEST_OPTIONS` was added to avoid having to account for every provider.
+It must be a JSON object and is passed through as additional provider-specific chat-completion parameters. Use `{}` for provider defaults.
+Temperature and output-token limits are not sent by default anymore by the application.
 
 ### Search Definitions
 

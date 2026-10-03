@@ -70,6 +70,7 @@ def _call_chat(
         response = client.chat.completions.create(
             model=config.model,
             messages=messages,
+            **config.request_options,
             **kwargs,
         )
         return {
@@ -99,8 +100,6 @@ def run_skills_extraction_preview(job: dict[str, Any]) -> dict[str, Any]:
     result = _call_chat(
         "skills_extraction",
         messages,
-        temperature=0.1,
-        max_tokens=10000,
         response_format={"type": "json_object"},
     )
     if result.get("error"):
@@ -128,8 +127,6 @@ def run_skills_matching_preview(job_skills: list[str]) -> dict[str, Any]:
     result = _call_chat(
         "skills_matching",
         messages,
-        temperature=0.1,
-        max_tokens=10000,
         response_format={"type": "json_object"},
     )
     result["candidate_skills"] = candidate_skills
@@ -182,8 +179,6 @@ def run_job_scoring_preview(job: dict[str, Any]) -> dict[str, Any]:
     result = _call_chat(
         "job_scoring",
         messages,
-        temperature=0.3,
-        max_tokens=10000,
     )
     if result.get("error"):
         return result
@@ -256,8 +251,7 @@ def run_resume_tailoring_preview(
         response = client.chat.completions.create(
             model=config.model,
             messages=messages,
-            temperature=0.2,
-            max_tokens=config.max_tokens,
+            **config.request_options,
         )
         raw_output = response.choices[0].message.content or ""
         result["raw_output"] = raw_output

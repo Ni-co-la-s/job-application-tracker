@@ -4,6 +4,7 @@ LLM Configuration Manager with per-stage configuration
 
 import os
 import logging
+import json
 from typing import Optional, Dict, Any
 from dataclasses import dataclass
 from openai import OpenAI
@@ -20,8 +21,11 @@ class StageConfig:
     api_key: str
     base_url: Optional[str] = None
     model: str = "gpt-4o-mini"
-    temperature: float = 0.3
-    max_tokens: int = 10000
+    request_options: Optional[Dict[str, Any]] = None
+
+    def __post_init__(self) -> None:
+        if self.request_options is None:
+            self.request_options = {}
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert config to dictionary"""
@@ -30,8 +34,7 @@ class StageConfig:
             "api_key": self.api_key,
             "base_url": self.base_url,
             "model": self.model,
-            "temperature": self.temperature,
-            "max_tokens": self.max_tokens,
+            "request_options": self.request_options,
         }
 
     @classmethod
@@ -42,8 +45,7 @@ class StageConfig:
             api_key=data.get("api_key", ""),
             base_url=data.get("base_url"),
             model=data.get("model", "gpt-4o-mini"),
-            temperature=data.get("temperature", 0.3),
-            max_tokens=data.get("max_tokens", 10000),
+            request_options=data.get("request_options", {}),
         )
 
 
@@ -75,18 +77,21 @@ class LLMConfigManager:
         base_url = os.getenv(f"{env_prefix}_BASE_URL") or None
         model = os.getenv(f"{env_prefix}_MODEL", "gpt-4o-mini")
 
-        # Set appropriate temperature defaults
-        temperature = 0.3  # Default for analytical tasks
-        if stage_name == "chat":
-            temperature = 0.7  # Higher for conversational tasks
+        raw_request_options = os.getenv(f"{env_prefix}_REQUEST_OPTIONS", "{}")
+        try:
+            request_options = json.loads(raw_request_options)
+            if not isinstance(request_options, dict):
+                raise ValueError("request options must be a JSON object")
+        except (json.JSONDecodeError, ValueError) as exc:
+            logger.warning("Invalid %s_REQUEST_OPTIONS: %s", env_prefix, exc)
+            request_options = {}
 
         return StageConfig(
             stage_name=stage_name,
             api_key=api_key or "",
             base_url=base_url,
             model=model,
-            temperature=temperature,
-            max_tokens=10000,
+            request_options=request_options,
         )
 
     def get_client_for_stage(self, stage_name: str) -> Optional[OpenAI]:
@@ -142,8 +147,7 @@ class LLMConfigManager:
             response = client.chat.completions.create(
                 model=config.model,
                 messages=[{"role": "user", "content": "Say 'test successful'"}],
-                max_tokens=10,
-                temperature=config.temperature,
+                **config.request_options,
             )
             if response.choices:
                 return True, f"{stage_name} ({config.model}) connection successful"
@@ -159,7 +163,7 @@ class LLMConfigManager:
                 "has_api_key": bool(config.api_key),
                 "model": config.model,
                 "base_url": config.base_url or "default OpenAI",
-                "temperature": config.temperature,
+                "request_options": config.request_options,
                 "configured": bool(config.api_key),
             }
 

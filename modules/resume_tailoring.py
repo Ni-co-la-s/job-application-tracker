@@ -83,8 +83,7 @@ def generate_tailoring_edits(
             },
             {"role": "user", "content": prompt},
         ],
-        temperature=0.2,
-        max_tokens=config.max_tokens,
+        **config.request_options,
     )
 
     raw_output = response.choices[0].message.content or ""

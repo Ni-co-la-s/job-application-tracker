@@ -150,8 +150,9 @@ def render_ai_tools(db: JobDatabase, jobs: list[dict[str, Any]]) -> None:
                                         "chat"
                                     ).model,
                                     messages=messages,
-                                    temperature=0.7,
-                                    max_tokens=500,
+                                    **config_manager.get_config_for_stage(
+                                        "chat"
+                                    ).request_options,
                                 )
                                 reply = response.choices[0].message.content
                             except Exception as e:
@@ -326,8 +327,9 @@ def render_ai_tools(db: JobDatabase, jobs: list[dict[str, Any]]) -> None:
                         response = client.chat.completions.create(
                             model=config_manager.get_config_for_stage("chat").model,
                             messages=messages,
-                            temperature=0.7,
-                            max_tokens=500,
+                            **config_manager.get_config_for_stage(
+                                "chat"
+                            ).request_options,
                         )
                         reply = response.choices[0].message.content
                     except Exception as e:

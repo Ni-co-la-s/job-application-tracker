@@ -317,8 +317,7 @@ async def skills_extraction(state: PipelineState) -> PipelineState:
                 },
                 {"role": "user", "content": prompt},
             ],
-            temperature=0.1,
-            max_tokens=5000,
+            **config.request_options,
             response_format={"type": "json_object"},
         )
 
@@ -388,8 +387,7 @@ async def skills_matching(state: PipelineState) -> PipelineState:
                 },
                 {"role": "user", "content": prompt},
             ],
-            temperature=0.1,
-            max_tokens=5000,
+            **config.request_options,
             response_format={"type": "json_object"},
         )
 
@@ -479,8 +477,7 @@ async def job_scoring(state: PipelineState) -> PipelineState:
                 },
                 {"role": "user", "content": prompt},
             ],
-            temperature=0.3,
-            max_tokens=5000,
+            **config.request_options,
         )
 
         content = response.choices[0].message.content

@@ -192,6 +192,7 @@ def _render_env_editor() -> None:
     env_content = _read_text_file(ENV_FILE)
     env_values, _ = _parse_env_lines(env_content)
     updates: dict[str, str] = {}
+    invalid_request_options = False
 
     config_manager = get_config_manager()
     config_summary = config_manager.get_config_summary()
@@ -225,6 +226,35 @@ def _render_env_editor() -> None:
                 key=f"env_{prefix}_API_KEY",
             ).strip()
 
+            request_options_key = f"{prefix}_REQUEST_OPTIONS"
+            current_options = env_values.get(request_options_key, "{}")
+            try:
+                parsed_options = json.loads(current_options)
+                if not isinstance(parsed_options, dict):
+                    raise ValueError("Request options must be a JSON object.")
+                current_options = json.dumps(parsed_options, indent=2)
+            except (json.JSONDecodeError, ValueError) as exc:
+                invalid_request_options = True
+                st.error(f"Invalid saved request options: {exc}")
+            options_text = st.text_area(
+                "Request options (JSON object)",
+                value=current_options,
+                key=f"env_{request_options_key}",
+                help='Provider-specific OpenAI-compatible request parameters, e.g. {"top_p": 0.8}. Leave {} for provider defaults.',
+                height=100,
+            )
+            try:
+                options_value = json.loads(options_text)
+                if not isinstance(options_value, dict):
+                    raise ValueError("Request options must be a JSON object.")
+                updates[request_options_key] = json.dumps(
+                    options_value, separators=(",", ":")
+                )
+            except (json.JSONDecodeError, ValueError) as exc:
+                invalid_request_options = True
+                st.error(f"Invalid request options: {exc}")
+                updates[request_options_key] = current_options
+
             status_col, test_col = st.columns([2, 1])
             with status_col:
                 if summary.get("configured"):
@@ -243,7 +273,12 @@ def _render_env_editor() -> None:
                     else:
                         st.error(message)
 
-    if st.button("💾 Save .env settings", type="primary", key="save_env"):
+    if st.button(
+        "💾 Save .env settings",
+        type="primary",
+        key="save_env",
+        disabled=invalid_request_options,
+    ):
         new_content = _serialize_env(env_content, updates)
         ENV_FILE.write_text(new_content, encoding="utf-8")
         reload_config_manager()
