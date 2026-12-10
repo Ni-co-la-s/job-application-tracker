@@ -323,11 +323,30 @@ def _migration_001_current_schema(connection: sqlite3.Connection) -> None:
         connection.execute(statement)
 
 
+def _migration_002_decisions_scoring(connection: sqlite3.Connection) -> None:
+    """Add columns for Decisions API scoring and tagging."""
+    _ensure_columns(
+        connection,
+        "jobs",
+        {
+            "tags": "TEXT",  # JSON object: tag name -> value (null if uncertain)
+            "score_source": "TEXT",  # 'llm' or 'decisions'
+            "decision_score": "REAL",  # expected 0-10 score from gemini-decision-1
+            "decision_p_pass": "REAL",  # P(score >= threshold) at scoring time
+        },
+    )
+
+
 MIGRATIONS = (
     Migration(
         1,
         "Create the current schema and migrate the resume registry",
         _migration_001_current_schema,
+    ),
+    Migration(
+        2,
+        "Add Decisions API scoring and tagging columns to jobs",
+        _migration_002_decisions_scoring,
     ),
 )
 CURRENT_SCHEMA_VERSION = MIGRATIONS[-1].version

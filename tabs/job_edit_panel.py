@@ -1,6 +1,7 @@
 """Job Edit Panel for editing job details, applications, and interview stages."""
 
 import datetime
+import json
 import logging
 from typing import Any
 
@@ -194,6 +195,28 @@ def render_edit_panel(db: JobDatabase, job_id: int, jobs: list[dict[str, Any]]) 
                 f"Job Hash: {job.get('job_hash', 'N/A')[:20] if job.get('job_hash') else 'N/A'}..."
             )
             st.text(f"Archived: {job.get('archived', 0)}")
+            st.text(f"Score Source: {job.get('score_source') or 'llm'}")
+            if job.get("decision_score") is not None:
+                p_pass = job.get("decision_p_pass")
+                st.text(
+                    f"Decisions Score: {job['decision_score']:.2f}"
+                    + (f" (P pass: {p_pass:.0%})" if p_pass is not None else "")
+                )
+
+        if job.get("tags"):
+            try:
+                tags = json.loads(job["tags"])
+            except (TypeError, ValueError):
+                tags = {}
+            if tags:
+                st.markdown(
+                    "**Tags:** "
+                    + " ".join(
+                        f"`{name}: {value}`"
+                        for name, value in tags.items()
+                        if value is not None
+                    )
+                )
 
         if job.get("llm_reasoning"):
             with st.expander("LLM Reasoning"):

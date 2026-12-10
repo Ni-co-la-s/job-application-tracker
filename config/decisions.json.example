@@ -1,0 +1,106 @@
+{
+  "_comment": "Gemini Decisions API configuration. Copy to config/decisions.json to customise. Every question key must match [A-Za-z0-9_-]+. The model never sees keys, so write the full question in 'instructions'.",
+
+  "scoring": {
+    "instructions": "Rate how well the candidate in CANDIDATE RESUME fits the role in JOB POSTING. Be harsh regarding seniority and mandatory requirements.",
+    "levels": [
+      "0 - Completely unrelated role or field.",
+      "1 - Disqualified: hard blocker such as wrong status (internship for a graduate), large seniority gap, missing mandatory language or degree.",
+      "2 - Disqualified: one clear blocker, otherwise loosely related.",
+      "3 - Some overlapping skills but wrong domain and too little experience.",
+      "4 - Tech stack partially matches; industry/domain or experience is clearly off.",
+      "5 - Tech stack matches, but domain is wrong or experience is slightly too low.",
+      "6 - Decent match: meets seniority and the core technical requirements.",
+      "7 - Good match: meets seniority and most technical requirements.",
+      "8 - Strong match: meets seniority and nearly all technical requirements.",
+      "9 - Excellent match: meets all requirements and some nice-to-haves.",
+      "10 - Perfect match: meets all requirements and nice-to-haves."
+    ]
+  },
+
+  "disqualifiers": {
+    "_comment": "Yes/no checks composed in code. If P(yes) >= cascade.disqualifier_cap_at the score is capped at disqualified_max_score. Ambiguous probabilities route the job to the LLM.",
+    "internship_mismatch": {
+      "instructions": "Is JOB POSTING an internship, thesis, apprenticeship or student job while CANDIDATE RESUME shows an already-graduated working professional?"
+    },
+    "seniority_mismatch": {
+      "instructions": "Does JOB POSTING require a Senior, Lead, Staff or Principal level (5+ years of experience) while CANDIDATE RESUME shows fewer than 3 years of professional experience?"
+    },
+    "language_barrier": {
+      "instructions": "Does JOB POSTING require native or fluent level in a language that CANDIDATE RESUME lists only at intermediate/basic level or not at all?"
+    },
+    "degree_mismatch": {
+      "instructions": "Does JOB POSTING require a specific regulated degree or licence (e.g. medical, law, nursing) that CANDIDATE RESUME does not show?"
+    }
+  },
+
+  "tags": {
+    "_comment": "Tags only look at JOB POSTING. type 'choice' needs an 'options' map (option -> description, '' if self-explanatory); type 'noul' produces a boolean tag. Tags below min_tag_confidence are stored as null.",
+    "seniority": {
+      "type": "choice",
+      "instructions": "What seniority level does JOB POSTING target?",
+      "options": {
+        "internship": "Internship, thesis, apprenticeship or student job.",
+        "junior": "Entry level or 0-2 years of experience.",
+        "mid": "Roughly 2-5 years of experience.",
+        "senior": "5+ years, senior individual contributor.",
+        "lead": "Lead, staff, principal, or people manager.",
+        "unspecified": "The posting gives no usable seniority signal."
+      }
+    },
+    "work_mode": {
+      "type": "choice",
+      "instructions": "What work arrangement does JOB POSTING offer?",
+      "options": {
+        "remote": "Fully remote.",
+        "hybrid": "Mix of remote and on-site days.",
+        "onsite": "Fully on-site.",
+        "unspecified": "The posting does not say."
+      }
+    },
+    "employment_type": {
+      "type": "choice",
+      "instructions": "What type of employment contract does JOB POSTING offer?",
+      "options": {
+        "permanent": "Permanent / full-time employee.",
+        "fixed_term": "Fixed-term or temporary employee contract.",
+        "contract": "Freelance, contractor or consulting engagement.",
+        "part_time": "Part-time employee.",
+        "internship": "Internship or apprenticeship.",
+        "unspecified": "The posting does not say."
+      }
+    },
+    "role_family": {
+      "type": "choice",
+      "instructions": "Which role family best describes JOB POSTING?",
+      "options": {
+        "data_science_ml": "Data science, machine learning, AI research or ML engineering.",
+        "data_engineering": "Data pipelines, data platforms, analytics engineering.",
+        "data_analytics": "BI, reporting, data/business analyst.",
+        "software_engineering": "Backend, frontend, full-stack or mobile development.",
+        "devops_cloud": "DevOps, SRE, cloud, infrastructure, platform.",
+        "management": "Engineering, product or project management.",
+        "other": "Anything outside these categories."
+      }
+    },
+    "mentions_salary": {
+      "type": "noul",
+      "instructions": "Does JOB POSTING state a concrete salary or salary range?"
+    },
+    "offers_visa_sponsorship": {
+      "type": "noul",
+      "instructions": "Does JOB POSTING explicitly offer visa sponsorship or relocation support?"
+    }
+  },
+
+  "cascade": {
+    "_comment": "Speculative-decoding style routing. Jobs whose P(score >= threshold) falls inside [uncertain_low, uncertain_high] are re-scored by the LLM.",
+    "uncertain_low": 0.2,
+    "uncertain_high": 0.8,
+    "disqualifier_cap_at": 0.8,
+    "disqualifier_ambiguous_low": 0.35,
+    "disqualified_max_score": 2,
+    "min_tag_confidence": 0.6,
+    "max_description_chars": 20000
+  }
+}
