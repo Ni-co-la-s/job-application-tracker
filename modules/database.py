@@ -102,6 +102,10 @@ class JobDatabase:
                 "partial_skills",
                 "missing_skills",
                 "heuristic_score",
+                "tags",
+                "score_source",
+                "decision_score",
+                "decision_p_pass",
             ]
 
             for field in updateable_fields:

@@ -151,6 +151,26 @@ def main() -> None:
         default=0.35,
         help="Heuristic score threshold for filtering jobs (default: 0.35)",
     )
+    parser.add_argument(
+        "--scoring-mode",
+        choices=["auto", "llm", "cascade", "decisions"],
+        default=None,
+        help=(
+            "llm: LLM scores every job. cascade: Gemini Decisions API scores all "
+            "jobs, LLM re-scores only those near the threshold. decisions: "
+            "Decisions API only. auto (default): cascade if DECISIONS_API_KEY/"
+            "GEMINI_API_KEY is set, else llm. Env: SCORING_MODE"
+        ),
+    )
+    parser.add_argument(
+        "--escalation-threshold",
+        type=int,
+        default=None,
+        help=(
+            "Score boundary used to decide which Decisions API scores are "
+            "uncertain and need LLM verification (default: --min-score)"
+        ),
+    )
 
     args = parser.parse_args()
 
@@ -278,6 +298,8 @@ def main() -> None:
         min_score=args.min_score,
         batch_size=args.batch_size,
         heuristic_threshold=args.heuristic_threshold,
+        scoring_mode=args.scoring_mode,
+        escalation_threshold=args.escalation_threshold,
     )
 
     # Process results

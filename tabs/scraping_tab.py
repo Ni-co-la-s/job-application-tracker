@@ -251,6 +251,17 @@ def render_scraping_tab() -> None:
                 value=10,
                 step=1,
             )
+            scoring_mode = st.selectbox(
+                "Scoring Mode",
+                options=["auto", "cascade", "llm", "decisions"],
+                index=0,
+                help=(
+                    "cascade: Gemini Decisions API scores every job, the LLM only "
+                    "re-scores jobs close to the minimum score. llm: LLM scores "
+                    "every job. decisions: Decisions API only. auto: cascade when "
+                    "DECISIONS_API_KEY/GEMINI_API_KEY is set, otherwise llm."
+                ),
+            )
 
             with st.expander("🔧 Advanced Options"):
                 proxies_enabled = st.checkbox("Use Proxies", value=False)
@@ -298,6 +309,8 @@ def render_scraping_tab() -> None:
             str(heuristic_threshold),
             "--batch-size",
             str(batch_size),
+            "--scoring-mode",
+            scoring_mode,
         ]
 
         if job_type != "Any":

@@ -4,6 +4,7 @@ LangGraph-based job processing pipeline:
 
 import logging
 import json
+import os
 from typing import TypedDict, List, Optional, Dict, Any
 import time
 import asyncio
@@ -18,7 +19,15 @@ from langgraph.graph import StateGraph, END
 from modules.llm_config import get_config_manager
 from modules.prompts_loader import get_prompt
 from modules.database import JobDatabase
+from modules.decisions_client import DecisionsClient, DecisionsConfig
+from modules.decision_scoring import (
+    build_decision_request,
+    interpret_decision,
+    load_decisions_config,
+)
 from constants import JOBS_DB, CANDIDATE_SKILLS_FILE, RESUME_FILE
+
+SCORING_MODES = ("auto", "llm", "cascade", "decisions")
 
 logger = logging.getLogger(__name__)
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -65,6 +74,11 @@ class PipelineState(TypedDict):
     heuristic_score: Optional[float]
     llm_score: Optional[int]
     llm_reasoning: Optional[str]
+
+    # Decisions API (cascade scoring / tagging)
+    decision: Optional[Dict[str, Any]]
+    tags: Optional[Dict[str, Any]]
+    score_source: Optional[str]  # "llm" | "decisions"
 
     # Error handling
     error: Optional[str]
@@ -556,7 +570,15 @@ async def save_job(state: PipelineState) -> PipelineState:
             "heuristic_score": state.get("heuristic_score", 0.0),
             "llm_score": llm_score,
             "llm_reasoning": state.get("llm_reasoning", ""),
+            "score_source": state.get("score_source") or "llm",
         }
+
+        decision = state.get("decision") or {}
+        if decision:
+            job_record["decision_score"] = decision.get("expected_score")
+            job_record["decision_p_pass"] = decision.get("p_pass")
+        if state.get("tags") is not None:
+            job_record["tags"] = json.dumps(state.get("tags"))
 
         job_record.pop("_min_score", None)
         job_record.pop("_heuristic_threshold", None)
@@ -573,8 +595,15 @@ async def save_job(state: PipelineState) -> PipelineState:
 # ============= Graph Construction =============
 
 
-def create_pipeline():
-    """Create and configure the LangGraph pipeline"""
+def create_pipeline(include_scoring: bool = True):
+    """Create and configure the LangGraph pipeline.
+
+    Args:
+        include_scoring: When False the graph stops after the heuristic filter.
+            Scoring and saving are then done in batch phases by
+            ``cascade_score`` / ``LangGraphPipeline`` (Decisions API first,
+            LLM only for low-confidence jobs).
+    """
 
     workflow = StateGraph(PipelineState)
 
@@ -583,8 +612,9 @@ def create_pipeline():
     workflow.add_node("skills_extraction", skills_extraction)
     workflow.add_node("skills_matching", skills_matching)
     workflow.add_node("heuristic_filter", heuristic_filter)
-    workflow.add_node("job_scoring", job_scoring)
-    workflow.add_node("save_job", save_job)
+    if include_scoring:
+        workflow.add_node("job_scoring", job_scoring)
+        workflow.add_node("save_job", save_job)
 
     # Set entry point
     workflow.set_entry_point("simhash_deduplication")
@@ -598,6 +628,10 @@ def create_pipeline():
     workflow.add_edge("skills_extraction", "skills_matching")
     workflow.add_edge("skills_matching", "heuristic_filter")
 
+    if not include_scoring:
+        workflow.add_edge("heuristic_filter", END)
+        return workflow.compile()
+
     workflow.add_conditional_edges(
         "heuristic_filter",
         lambda state: "job_scoring" if state.get("should_continue", False) else END,
@@ -607,6 +641,110 @@ def create_pipeline():
     workflow.add_edge("save_job", END)
 
     return workflow.compile()
+
+
+# ============= Cascade scoring (Decisions API -> LLM) =============
+
+
+def resolve_scoring_mode(mode: Optional[str]) -> str:
+    """Resolve ``auto`` to ``cascade`` when a Decisions API key is configured."""
+    mode = (mode or os.getenv("SCORING_MODE") or "auto").lower()
+    if mode not in SCORING_MODES:
+        logger.warning(f"Unknown scoring mode '{mode}', falling back to 'auto'")
+        mode = "auto"
+    if mode == "auto":
+        return "cascade" if DecisionsConfig.from_env().enabled else "llm"
+    return mode
+
+
+async def cascade_score(
+    states: List[PipelineState],
+    threshold: int,
+    llm_concurrency: int,
+    allow_escalation: bool = True,
+    decisions_client: Optional[DecisionsClient] = None,
+    decisions_cfg: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Score jobs speculatively: Decisions API batch first, LLM batch second.
+
+    Phase 1 sends one Decisions API request per job, all concurrently, and
+    gets a calibrated score distribution, disqualifier probabilities and tags.
+    Phase 2 sends only the jobs whose P(score >= threshold) is uncertain (or
+    whose Decisions call failed) to the LLM ``job_scoring`` node, again
+    concurrently (bounded by ``llm_concurrency``).
+
+    States are updated in place. Returns run statistics.
+    """
+    stats = {"decisions": 0, "escalated": 0, "decisions_errors": 0, "tokens": 0}
+    if not states:
+        return stats
+
+    try:
+        with open(RESUME_FILE, "r", encoding="utf-8") as f:
+            resume = f.read()
+    except FileNotFoundError:
+        for state in states:
+            state["error"] = "Resume file not found"
+            state["should_continue"] = False
+        return stats
+
+    cfg = decisions_cfg or load_decisions_config()
+    client = decisions_client or DecisionsClient()
+
+    # ---- Phase 1: Decisions API (draft) ----
+    t0 = time.time()
+    requests = [build_decision_request(s["job_data"], resume, cfg) for s in states]
+    results = await client.decide_many(requests)
+    stats["decisions"] = len(results)
+
+    to_verify: List[PipelineState] = []
+    for state, result in zip(states, results):
+        stats["tokens"] += int((result.usage or {}).get("total_tokens", 0) or 0)
+        outcome = interpret_decision(result, threshold, cfg, allow_escalation)
+        state["decision"] = outcome.to_dict()
+        state["tags"] = outcome.tags or None
+
+        if outcome.error:
+            stats["decisions_errors"] += 1
+        if outcome.needs_llm:
+            to_verify.append(state)
+        elif outcome.final_score is not None:
+            state["llm_score"] = outcome.final_score
+            state["llm_reasoning"] = outcome.reasoning
+            state["score_source"] = "decisions"
+        else:
+            state["error"] = f"Decisions scoring failed: {outcome.error}"
+            state["should_continue"] = False
+
+    logger.info(
+        f"Decisions API: {len(states)} jobs in {time.time() - t0:.2f}s, "
+        f"{len(to_verify)} routed to LLM, {stats['decisions_errors']} errors"
+    )
+
+    # ---- Phase 2: LLM (verify low-confidence jobs only) ----
+    stats["escalated"] = len(to_verify)
+    if to_verify:
+        t1 = time.time()
+        semaphore = asyncio.Semaphore(max(1, llm_concurrency))
+
+        async def verify(state: PipelineState) -> None:
+            async with semaphore:
+                await job_scoring(state)
+            if not state.get("error"):
+                state["score_source"] = "llm"
+                reason = (state.get("decision") or {}).get("escalation_reason")
+                if reason:
+                    state["llm_reasoning"] = (
+                        f"{state.get('llm_reasoning') or ''}\n\n"
+                        f"[Re-scored by LLM: {reason}]"
+                    ).strip()
+
+        await asyncio.gather(*(verify(s) for s in to_verify))
+        logger.info(
+            f"LLM verification: {len(to_verify)} jobs in {time.time() - t1:.2f}s"
+        )
+
+    return stats
 
 
 # ============= Main Pipeline Class =============
@@ -619,12 +757,43 @@ def chunked(iterable, size):
         yield chunk
 
 
+def new_initial_state(job: Dict[str, Any]) -> PipelineState:
+    """Fresh pipeline state for one job."""
+    return {
+        "job_data": job,
+        "job_hash": None,
+        "is_duplicate": False,
+        "extracted_skills": None,
+        "match_result": None,
+        "heuristic_score": None,
+        "llm_score": None,
+        "llm_reasoning": None,
+        "decision": None,
+        "tags": None,
+        "score_source": None,
+        "error": None,
+        "should_continue": True,
+    }
+
+
+def is_scoring_candidate(state: PipelineState) -> bool:
+    """True when a prefiltered job passed dedupe + heuristic and needs scoring."""
+    return (
+        not state.get("is_duplicate")
+        and not state.get("error")
+        and bool(state.get("should_continue"))
+    )
+
+
 class LangGraphPipeline:
     """Pipeline using LangGraph's batch processing"""
 
-    def __init__(self):
-        self.workflow = create_pipeline()
+    def __init__(self, scoring_mode: Optional[str] = None):
+        self.scoring_mode = resolve_scoring_mode(scoring_mode)
+        # In cascade/decisions mode scoring runs as separate batch phases.
+        self.workflow = create_pipeline(include_scoring=self.scoring_mode == "llm")
         self.seen_hashes = set()
+        self.last_stats: Dict[str, Any] = {}
 
     async def process_batch(
         self,
@@ -632,6 +801,7 @@ class LangGraphPipeline:
         min_score: int = 0,
         batch_size: int = 50,
         heuristic_threshold: float = 0.35,
+        escalation_threshold: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """
         Process jobs in batches using LangGraph's ainvoke with concurrency.
@@ -641,21 +811,30 @@ class LangGraphPipeline:
             min_score: Minimum score to save
             batch_size: Number of jobs to process concurrently
             heuristic_threshold: Heuristic score threshold for filtering (default: 0.35)
+            escalation_threshold: Score boundary used to decide which
+                Decisions API scores are "close" and need LLM verification
+                (cascade mode only). Defaults to ``min_score``.
         """
 
         total_start = time.time()
         self.seen_hashes.clear()
+        speculative = self.scoring_mode in ("cascade", "decisions")
+        threshold = min_score if escalation_threshold is None else escalation_threshold
 
         logger.info(f"\n{'=' * 60}")
         logger.info(f"Processing {len(jobs)} jobs with LangGraph batch processing")
         logger.info(f"Batch size: {batch_size} concurrent workflows")
+        logger.info(f"Scoring mode: {self.scoring_mode}")
         logger.info(f"{'=' * 60}")
 
         all_results = []
+        # (position in all_results, final prefilter state) awaiting scoring
+        pending: List[tuple[int, PipelineState]] = []
         num_chunks = (len(jobs) - 1) // batch_size + 1
 
         for chunk_idx, job_chunk in enumerate(chunked(jobs, batch_size), 1):
             chunk_start = time.time()
+            chunk_offset = len(all_results)
             logger.info(
                 f"\n--- Chunk {chunk_idx}/{num_chunks} ({len(job_chunk)} jobs) ---"
             )
@@ -687,23 +866,7 @@ class LangGraphPipeline:
 
                 self.seen_hashes.add(job_hash)
 
-                indexed_states.append(
-                    (
-                        idx,
-                        {
-                            "job_data": job,
-                            "job_hash": None,
-                            "is_duplicate": False,
-                            "extracted_skills": None,
-                            "match_result": None,
-                            "heuristic_score": None,
-                            "llm_score": None,
-                            "llm_reasoning": None,
-                            "error": None,
-                            "should_continue": True,
-                        },
-                    )
-                )
+                indexed_states.append((idx, new_initial_state(job)))
 
             if indexed_states:
                 # Process chunk using ainvoke with asyncio.gather for concurrency
@@ -722,6 +885,10 @@ class LangGraphPipeline:
                             "skills_extracted": 0,
                             "skills_matched": 0,
                         }
+                    elif speculative and is_scoring_candidate(final_state):
+                        # Placeholder, filled after the batch scoring phases
+                        pending.append((chunk_offset + idx, final_state))
+                        chunk_results[idx] = {"status": "pending"}
                     else:
                         chunk_results[idx] = self._format_result(
                             final_state, min_score, heuristic_threshold
@@ -746,6 +913,25 @@ class LangGraphPipeline:
                 f"Chunk {chunk_idx} complete in {chunk_time:.2f}s ({chunk_time / len(job_chunk):.2f}s per job)"
             )
 
+        # Speculative scoring: one Decisions batch, then one LLM batch for the
+        # low-confidence subset, then save.
+        if pending:
+            logger.info(f"\n--- Scoring {len(pending)} jobs (Decisions API -> LLM) ---")
+            states = [state for _, state in pending]
+            self.last_stats = await cascade_score(
+                states,
+                threshold=threshold,
+                llm_concurrency=batch_size,
+                allow_escalation=self.scoring_mode == "cascade",
+            )
+            for state in states:
+                if not state.get("error"):
+                    await save_job(state)
+            for position, state in pending:
+                all_results[position] = self._format_result(
+                    state, min_score, heuristic_threshold
+                )
+
         # Summary
         total_time = time.time() - total_start
         accepted = sum(1 for r in all_results if r["status"] == "accepted")
@@ -754,11 +940,17 @@ class LangGraphPipeline:
 
         logger.info(f"\n{'=' * 60}")
         logger.info(
-            f"COMPLETE in {total_time:.2f}s ({total_time / len(jobs):.2f}s per job)"
+            f"COMPLETE in {total_time:.2f}s ({total_time / max(len(jobs), 1):.2f}s per job)"
         )
         logger.info(
             f"  Accepted: {accepted}, Duplicates: {duplicates}, Rejected: {rejected}"
         )
+        if self.last_stats:
+            logger.info(
+                f"  Decisions API scored: {self.last_stats.get('decisions', 0)}, "
+                f"escalated to LLM: {self.last_stats.get('escalated', 0)}, "
+                f"Decisions errors: {self.last_stats.get('decisions_errors', 0)}"
+            )
         logger.info(f"{'=' * 60}\n")
 
         return all_results
@@ -793,6 +985,7 @@ class LangGraphPipeline:
         else:
             skills_matched = 0
 
+        decision = state.get("decision") or {}
         return {
             "status": status,
             "reason": reason,
@@ -800,6 +993,11 @@ class LangGraphPipeline:
             "llm_score": state.get("llm_score", 0) or 0,
             "skills_extracted": len(extracted_skills),
             "skills_matched": skills_matched,
+            "score_source": state.get("score_source"),
+            "tags": state.get("tags"),
+            "decision_score": decision.get("expected_score"),
+            "decision_p_pass": decision.get("p_pass"),
+            "escalation_reason": decision.get("escalation_reason"),
         }
 
 
@@ -811,6 +1009,8 @@ def run_batch_through_pipeline(
     min_score: int = 0,
     batch_size: int = 50,
     heuristic_threshold: float = 0.35,
+    scoring_mode: Optional[str] = None,
+    escalation_threshold: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """
     Synchronous wrapper for processing jobs.
@@ -822,10 +1022,16 @@ def run_batch_through_pipeline(
                    - OpenAI: 50-100 works well
                    - Local LLMs: 1-5 based on VRAM
         heuristic_threshold: Heuristic score threshold for filtering (default: 0.35)
+        scoring_mode: "llm", "cascade", "decisions" or "auto" (default: env
+            SCORING_MODE, else cascade if a Decisions API key is set)
+        escalation_threshold: Score boundary for LLM verification in cascade
+            mode (default: min_score)
     """
-    pipeline = LangGraphPipeline()
+    pipeline = LangGraphPipeline(scoring_mode=scoring_mode)
     return asyncio.run(
-        pipeline.process_batch(jobs, min_score, batch_size, heuristic_threshold)
+        pipeline.process_batch(
+            jobs, min_score, batch_size, heuristic_threshold, escalation_threshold
+        )
     )
 
 
@@ -833,6 +1039,7 @@ async def process_single_job_async(
     job_data: Dict[str, Any],
     min_score: int = 0,
     heuristic_threshold: float = 0.35,
+    scoring_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Process a single job through the pipeline asynchronously.
@@ -841,6 +1048,7 @@ async def process_single_job_async(
         job_data: Job dictionary with all required fields
         min_score: Minimum score to save (default: 0)
         heuristic_threshold: Heuristic score threshold for filtering (default: 0.35)
+        scoring_mode: See ``run_batch_through_pipeline``
 
     Returns:
         Dictionary with processed job data including pipeline results
@@ -850,23 +1058,22 @@ async def process_single_job_async(
     job_data["_heuristic_threshold"] = heuristic_threshold
 
     # Create initial state
-    initial_state = {
-        "job_data": job_data,
-        "job_hash": None,
-        "is_duplicate": False,
-        "extracted_skills": None,
-        "match_result": None,
-        "heuristic_score": None,
-        "llm_score": None,
-        "llm_reasoning": None,
-        "error": None,
-        "should_continue": True,
-    }
+    initial_state = new_initial_state(job_data)
 
     # Create pipeline and process job
-    pipeline = LangGraphPipeline()
+    pipeline = LangGraphPipeline(scoring_mode=scoring_mode)
     try:
         final_state = await pipeline.workflow.ainvoke(initial_state)
+
+        if pipeline.scoring_mode != "llm" and is_scoring_candidate(final_state):
+            await cascade_score(
+                [final_state],
+                threshold=min_score,
+                llm_concurrency=1,
+                allow_escalation=pipeline.scoring_mode == "cascade",
+            )
+            if not final_state.get("error"):
+                await save_job(final_state)
 
         # Extract results
         result = {
@@ -878,6 +1085,9 @@ async def process_single_job_async(
             "heuristic_score": final_state.get("heuristic_score", 0.0),
             "llm_score": final_state.get("llm_score", 0),
             "llm_reasoning": final_state.get("llm_reasoning", ""),
+            "score_source": final_state.get("score_source"),
+            "tags": final_state.get("tags"),
+            "decision": final_state.get("decision"),
             "error": final_state.get("error"),
             "should_continue": final_state.get("should_continue", False),
             "status": "processed",
